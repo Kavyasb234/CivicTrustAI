@@ -1,6 +1,9 @@
 
 
+
+
 import sqlite3
+import json
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -15,7 +18,7 @@ ALLOWED_STATUSES = {
 
 
 def get_connection():
-    """Create and return a database connection."""
+    """Create a database connection with foreign keys enabled."""
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
@@ -63,6 +66,33 @@ def initialize_database():
                 complaint_id INTEGER NOT NULL,
                 message TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (complaint_id)
+                    REFERENCES complaints(id)
+                    ON DELETE CASCADE
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS resolution_evidence (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                complaint_id INTEGER NOT NULL,
+                image_path TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                review_status TEXT NOT NULL DEFAULT 'Pending',
+                FOREIGN KEY (complaint_id)
+                    REFERENCES complaints(id)
+                    ON DELETE CASCADE
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS followup_evidence (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                complaint_id INTEGER NOT NULL,
+                image_path TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                comparison_results TEXT,
+                review_status TEXT NOT NULL DEFAULT 'Pending',
                 FOREIGN KEY (complaint_id)
                     REFERENCES complaints(id)
                     ON DELETE CASCADE
@@ -125,7 +155,7 @@ def get_complaint_by_id(complaint_id):
 
 
 def update_complaint_status(complaint_id, status):
-    """Update status and resolution timestamp."""
+    """Update complaint status and resolution timestamp."""
     if status not in ALLOWED_STATUSES:
         raise ValueError("Invalid complaint status.")
 
@@ -155,7 +185,7 @@ def update_resolution_details(complaint_id, details):
 
 
 def add_followup(complaint_id, message):
-    """Add an update to an existing complaint."""
+    """Add a text update to an existing complaint."""
     if not message or not message.strip():
         raise ValueError("Follow-up message cannot be empty.")
 
@@ -168,7 +198,7 @@ def add_followup(complaint_id, message):
 
 
 def get_followups(complaint_id):
-    """Return follow-ups for a complaint."""
+    """Return text follow-ups for a complaint."""
     with get_connection() as connection:
         rows = connection.execute("""
             SELECT * FROM followups
@@ -176,6 +206,98 @@ def get_followups(complaint_id):
             ORDER BY id ASC
         """, (complaint_id,)).fetchall()
         return [dict(row) for row in rows]
+
+
+def _validate_evidence(complaint_id, image_path):
+    """Validate the complaint and image path before saving evidence."""
+    if not image_path or not str(image_path).strip():
+        raise ValueError("Image path cannot be empty.")
+
+    if not get_complaint_by_id(complaint_id):
+        raise ValueError(
+            f"Complaint with ID {complaint_id} does not exist."
+        )
+
+
+def save_resolution_evidence(
+    complaint_id,
+    image_path,
+    review_status="Pending",
+):
+    """Save resolution evidence and return its evidence ID."""
+    _validate_evidence(complaint_id, image_path)
+
+    with get_connection() as connection:
+        cursor = connection.execute("""
+            INSERT INTO resolution_evidence (
+                complaint_id, image_path, review_status
+            )
+            VALUES (?, ?, ?)
+        """, (complaint_id, str(image_path).strip(), review_status))
+        return cursor.lastrowid
+
+
+def save_followup_evidence(
+    complaint_id,
+    image_path,
+    comparison_results=None,
+    review_status="Pending",
+):
+    """Save follow-up evidence and optional comparison results."""
+    _validate_evidence(complaint_id, image_path)
+
+    if isinstance(comparison_results, (dict, list)):
+        comparison_results = json.dumps(comparison_results)
+
+    with get_connection() as connection:
+        cursor = connection.execute("""
+            INSERT INTO followup_evidence (
+                complaint_id,
+                image_path,
+                comparison_results,
+                review_status
+            )
+            VALUES (?, ?, ?, ?)
+        """, (
+            complaint_id,
+            str(image_path).strip(),
+            comparison_results,
+            review_status,
+        ))
+        return cursor.lastrowid
+
+
+def get_evidence_for_complaint(complaint_id):
+    """
+    Return resolution and follow-up evidence for one complaint.
+
+    Result format:
+    {
+        "resolution_evidence": [...],
+        "followup_evidence": [...]
+    }
+    """
+    with get_connection() as connection:
+        resolution_rows = connection.execute("""
+            SELECT * FROM resolution_evidence
+            WHERE complaint_id = ?
+            ORDER BY id ASC
+        """, (complaint_id,)).fetchall()
+
+        followup_rows = connection.execute("""
+            SELECT * FROM followup_evidence
+            WHERE complaint_id = ?
+            ORDER BY id ASC
+        """, (complaint_id,)).fetchall()
+
+        return {
+            "resolution_evidence": [
+                dict(row) for row in resolution_rows
+            ],
+            "followup_evidence": [
+                dict(row) for row in followup_rows
+            ],
+        }
 
 
 def get_dashboard_stats():
@@ -188,6 +310,7 @@ def get_dashboard_stats():
         """).fetchall()
 
         counts = {status: 0 for status in ALLOWED_STATUSES}
+
         for row in rows:
             counts[row["status"]] = row["total"]
 
@@ -195,6 +318,7 @@ def get_dashboard_stats():
         return counts
 
 
+# Backward-compatible function name.
 init_db = initialize_database
 
 
