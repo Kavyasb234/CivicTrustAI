@@ -1,10 +1,13 @@
 
-
-
-
 import sqlite3
 import json
 from pathlib import Path
+from contextlib import contextmanager
+
+
+# --------------------------------------------------
+# DATABASE CONFIGURATION
+# --------------------------------------------------
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "civictrust.db"
@@ -16,6 +19,16 @@ ALLOWED_STATUSES = {
     "Rejected",
 }
 
+ALLOWED_REVIEW_STATUSES = {
+    "Pending",
+    "Approved",
+    "Rejected",
+}
+
+
+# --------------------------------------------------
+# DATABASE CONNECTION
+# --------------------------------------------------
 
 def get_connection():
     """Create a database connection with foreign keys enabled."""
@@ -25,9 +38,27 @@ def get_connection():
     return connection
 
 
+@contextmanager
+def database_connection():
+    """Open a database connection and always close it."""
+    connection = get_connection()
+
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+
+# --------------------------------------------------
+# INITIALIZE DATABASE AND CREATE TABLES
+# --------------------------------------------------
+
 def initialize_database():
-    """Create tables and safely upgrade an existing database."""
-    with get_connection() as connection:
+    """Create database tables and safely add missing columns."""
+
+    with database_connection() as connection:
+
         connection.execute("""
             CREATE TABLE IF NOT EXISTS complaints (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -36,89 +67,105 @@ def initialize_database():
                 description TEXT NOT NULL,
                 location TEXT NOT NULL,
                 image_path TEXT,
-                status TEXT NOT NULL DEFAULT 'Pending',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                status TEXT DEFAULT 'Pending',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
-        columns = {
+        # Add missing columns to existing complaints table.
+        complaint_columns = {
             row["name"]
             for row in connection.execute(
                 "PRAGMA table_info(complaints)"
             ).fetchall()
         }
 
-        if "resolution_details" not in columns:
+        if "resolution_details" not in complaint_columns:
             connection.execute("""
                 ALTER TABLE complaints
                 ADD COLUMN resolution_details TEXT
             """)
 
-        if "resolved_at" not in columns:
+        if "resolved_at" not in complaint_columns:
             connection.execute("""
                 ALTER TABLE complaints
                 ADD COLUMN resolved_at TEXT
             """)
 
+        # Follow-up messages.
         connection.execute("""
             CREATE TABLE IF NOT EXISTS followups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 complaint_id INTEGER NOT NULL,
                 message TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (complaint_id)
                     REFERENCES complaints(id)
                     ON DELETE CASCADE
             )
         """)
 
+        # Evidence submitted when a complaint is resolved.
         connection.execute("""
             CREATE TABLE IF NOT EXISTS resolution_evidence (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 complaint_id INTEGER NOT NULL,
                 image_path TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                review_status TEXT NOT NULL DEFAULT 'Pending',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                review_status TEXT DEFAULT 'Pending',
                 FOREIGN KEY (complaint_id)
                     REFERENCES complaints(id)
                     ON DELETE CASCADE
             )
         """)
 
+        # Evidence submitted during complaint follow-ups.
         connection.execute("""
             CREATE TABLE IF NOT EXISTS followup_evidence (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 complaint_id INTEGER NOT NULL,
                 image_path TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 comparison_results TEXT,
-                review_status TEXT NOT NULL DEFAULT 'Pending',
+                review_status TEXT DEFAULT 'Pending',
                 FOREIGN KEY (complaint_id)
                     REFERENCES complaints(id)
                     ON DELETE CASCADE
             )
         """)
 
+
+# --------------------------------------------------
+# COMPLAINT FUNCTIONS
+# --------------------------------------------------
 
 def save_complaint(
     citizen_name,
     category,
     description,
     location,
-    image_path=None,
+    image_path=None
 ):
-    """Save a complaint and return its ID."""
-    with get_connection() as connection:
+    """Save a new complaint and return its ID."""
+
+    with database_connection() as connection:
         cursor = connection.execute("""
             INSERT INTO complaints (
-                citizen_name, category, description,
-                location, image_path
+                citizen_name,
+                category,
+                description,
+                location,
+                image_path
             )
             VALUES (?, ?, ?, ?, ?)
         """, (
-            citizen_name, category, description,
-            location, image_path,
+            citizen_name,
+            category,
+            description,
+            location,
+            image_path
         ))
+
         return cursor.lastrowid
 
 
@@ -127,42 +174,70 @@ def add_complaint(
     category,
     description,
     location,
-    image_path=None,
+    image_path=None
 ):
-    """Alternative name for saving a complaint."""
+    """Compatibility alias for saving a complaint."""
+
     return save_complaint(
-        citizen_name, category, description,
-        location, image_path,
+        citizen_name,
+        category,
+        description,
+        location,
+        image_path
     )
 
 
 def get_all_complaints():
-    """Return all complaints, newest first."""
-    with get_connection() as connection:
+    """Retrieve all complaints, newest first."""
+
+    with database_connection() as connection:
         rows = connection.execute("""
-            SELECT * FROM complaints ORDER BY id DESC
+            SELECT *
+            FROM complaints
+            ORDER BY created_at DESC, id DESC
         """).fetchall()
+
         return [dict(row) for row in rows]
 
 
 def get_complaint_by_id(complaint_id):
-    """Return one complaint or None."""
-    with get_connection() as connection:
+    """Retrieve one complaint using its ID."""
+
+    if (
+        isinstance(complaint_id, bool)
+        or not isinstance(complaint_id, int)
+        or complaint_id <= 0
+    ):
+        return None
+
+    with database_connection() as connection:
         row = connection.execute("""
-            SELECT * FROM complaints WHERE id = ?
+            SELECT *
+            FROM complaints
+            WHERE id = ?
         """, (complaint_id,)).fetchone()
+
         return dict(row) if row else None
 
 
 def update_complaint_status(complaint_id, status):
-    """Update complaint status and resolution timestamp."""
+    """Update complaint status and resolved timestamp."""
+
     if status not in ALLOWED_STATUSES:
         raise ValueError("Invalid complaint status.")
 
-    with get_connection() as connection:
+    if (
+        isinstance(complaint_id, bool)
+        or not isinstance(complaint_id, int)
+        or complaint_id <= 0
+    ):
+        return False
+
+    with database_connection() as connection:
         cursor = connection.execute("""
             UPDATE complaints
-            SET status = ?,
+            SET
+                status = ?,
                 resolved_at = CASE
                     WHEN ? = 'Resolved'
                     THEN CURRENT_TIMESTAMP
@@ -170,86 +245,159 @@ def update_complaint_status(complaint_id, status):
                 END
             WHERE id = ?
         """, (status, status, complaint_id))
+
         return cursor.rowcount > 0
 
 
 def update_resolution_details(complaint_id, details):
-    """Save resolution notes."""
-    with get_connection() as connection:
+    """Save resolution details for a complaint."""
+
+    if (
+        isinstance(complaint_id, bool)
+        or not isinstance(complaint_id, int)
+        or complaint_id <= 0
+    ):
+        return False
+
+    with database_connection() as connection:
         cursor = connection.execute("""
             UPDATE complaints
             SET resolution_details = ?
             WHERE id = ?
         """, (details, complaint_id))
+
         return cursor.rowcount > 0
 
 
+def save_resolution(complaint_id, details):
+    """Compatibility alias for saving resolution details."""
+
+    return update_resolution_details(complaint_id, details)
+
+
+# --------------------------------------------------
+# FOLLOW-UP FUNCTIONS
+# --------------------------------------------------
+
 def add_followup(complaint_id, message):
-    """Add a text update to an existing complaint."""
-    if not message or not message.strip():
+    """Add a follow-up message to a complaint."""
+
+    if not isinstance(message, str) or not message.strip():
         raise ValueError("Follow-up message cannot be empty.")
 
-    with get_connection() as connection:
+    if get_complaint_by_id(complaint_id) is None:
+        raise ValueError("Invalid complaint ID.")
+
+    with database_connection() as connection:
         cursor = connection.execute("""
             INSERT INTO followups (complaint_id, message)
             VALUES (?, ?)
         """, (complaint_id, message.strip()))
+
         return cursor.lastrowid
 
 
 def get_followups(complaint_id):
-    """Return text follow-ups for a complaint."""
-    with get_connection() as connection:
+    """Retrieve all follow-up messages for a complaint."""
+
+    if get_complaint_by_id(complaint_id) is None:
+        return []
+
+    with database_connection() as connection:
         rows = connection.execute("""
-            SELECT * FROM followups
+            SELECT *
+            FROM followups
             WHERE complaint_id = ?
-            ORDER BY id ASC
+            ORDER BY created_at ASC, id ASC
         """, (complaint_id,)).fetchall()
+
         return [dict(row) for row in rows]
 
 
-def _validate_evidence(complaint_id, image_path):
-    """Validate the complaint and image path before saving evidence."""
-    if not image_path or not str(image_path).strip():
-        raise ValueError("Image path cannot be empty.")
+# --------------------------------------------------
+# EVIDENCE VALIDATION
+# --------------------------------------------------
 
-    if not get_complaint_by_id(complaint_id):
-        raise ValueError(
-            f"Complaint with ID {complaint_id} does not exist."
+def _validate_evidence(complaint_id, image_path):
+    """Check complaint ID and evidence image file."""
+
+    if (
+        isinstance(complaint_id, bool)
+        or not isinstance(complaint_id, int)
+        or complaint_id <= 0
+    ):
+        raise ValueError("Invalid complaint ID.")
+
+    if not isinstance(image_path, str) or not image_path.strip():
+        raise ValueError("Evidence image path cannot be empty.")
+
+    if get_complaint_by_id(complaint_id) is None:
+        raise ValueError("Complaint does not exist.")
+
+    image_file = Path(image_path)
+
+    if not image_file.is_absolute():
+        image_file = BASE_DIR / image_file
+
+    if not image_file.is_file():
+        raise FileNotFoundError(
+            f"Evidence image file does not exist: {image_path}"
         )
 
+
+def _validate_review_status(review_status):
+    """Check whether the evidence review status is allowed."""
+
+    if review_status not in ALLOWED_REVIEW_STATUSES:
+        raise ValueError("Invalid evidence review status.")
+
+
+# --------------------------------------------------
+# RESOLUTION EVIDENCE
+# --------------------------------------------------
 
 def save_resolution_evidence(
     complaint_id,
     image_path,
-    review_status="Pending",
+    review_status="Pending"
 ):
-    """Save resolution evidence and return its evidence ID."""
-    _validate_evidence(complaint_id, image_path)
+    """Save resolution evidence after validating the image."""
 
-    with get_connection() as connection:
+    _validate_evidence(complaint_id, image_path)
+    _validate_review_status(review_status)
+
+    with database_connection() as connection:
         cursor = connection.execute("""
             INSERT INTO resolution_evidence (
-                complaint_id, image_path, review_status
+                complaint_id,
+                image_path,
+                review_status
             )
             VALUES (?, ?, ?)
-        """, (complaint_id, str(image_path).strip(), review_status))
+        """, (complaint_id, image_path, review_status))
+
         return cursor.lastrowid
 
+
+# --------------------------------------------------
+# FOLLOW-UP EVIDENCE
+# --------------------------------------------------
 
 def save_followup_evidence(
     complaint_id,
     image_path,
     comparison_results=None,
-    review_status="Pending",
+    review_status="Pending"
 ):
-    """Save follow-up evidence and optional comparison results."""
+    """Save follow-up evidence and comparison results."""
+
     _validate_evidence(complaint_id, image_path)
+    _validate_review_status(review_status)
 
     if isinstance(comparison_results, (dict, list)):
         comparison_results = json.dumps(comparison_results)
 
-    with get_connection() as connection:
+    with database_connection() as connection:
         cursor = connection.execute("""
             INSERT INTO followup_evidence (
                 complaint_id,
@@ -260,34 +408,41 @@ def save_followup_evidence(
             VALUES (?, ?, ?, ?)
         """, (
             complaint_id,
-            str(image_path).strip(),
+            image_path,
             comparison_results,
-            review_status,
+            review_status
         ))
+
         return cursor.lastrowid
 
 
-def get_evidence_for_complaint(complaint_id):
-    """
-    Return resolution and follow-up evidence for one complaint.
+# --------------------------------------------------
+# RETRIEVE EVIDENCE
+# --------------------------------------------------
 
-    Result format:
-    {
-        "resolution_evidence": [...],
-        "followup_evidence": [...]
-    }
-    """
-    with get_connection() as connection:
+def get_evidence_for_complaint(complaint_id):
+    """Retrieve all evidence linked to a complaint."""
+
+    if get_complaint_by_id(complaint_id) is None:
+        return {
+            "resolution_evidence": [],
+            "followup_evidence": []
+        }
+
+    with database_connection() as connection:
+
         resolution_rows = connection.execute("""
-            SELECT * FROM resolution_evidence
+            SELECT *
+            FROM resolution_evidence
             WHERE complaint_id = ?
-            ORDER BY id ASC
+            ORDER BY created_at ASC, id ASC
         """, (complaint_id,)).fetchall()
 
         followup_rows = connection.execute("""
-            SELECT * FROM followup_evidence
+            SELECT *
+            FROM followup_evidence
             WHERE complaint_id = ?
-            ORDER BY id ASC
+            ORDER BY created_at ASC, id ASC
         """, (complaint_id,)).fetchall()
 
         return {
@@ -296,32 +451,55 @@ def get_evidence_for_complaint(complaint_id):
             ],
             "followup_evidence": [
                 dict(row) for row in followup_rows
-            ],
+            ]
         }
 
 
+# --------------------------------------------------
+# DASHBOARD STATISTICS
+# --------------------------------------------------
+
 def get_dashboard_stats():
-    """Return complaint counts for the dashboard."""
-    with get_connection() as connection:
+    """Get total complaints and complaint counts by status."""
+
+    with database_connection() as connection:
+
+        total = connection.execute("""
+            SELECT COUNT(*) AS count
+            FROM complaints
+        """).fetchone()["count"]
+
         rows = connection.execute("""
-            SELECT status, COUNT(*) AS total
+            SELECT status, COUNT(*) AS count
             FROM complaints
             GROUP BY status
         """).fetchall()
 
-        counts = {status: 0 for status in ALLOWED_STATUSES}
+        stats = {
+            "total": total,
+            "Pending": 0,
+            "In Progress": 0,
+            "Resolved": 0,
+            "Rejected": 0
+        }
 
         for row in rows:
-            counts[row["status"]] = row["total"]
+            stats[row["status"]] = row["count"]
 
-        counts["total"] = sum(counts.values())
-        return counts
+        return stats
 
 
-# Backward-compatible function name.
+# --------------------------------------------------
+# COMPATIBILITY ALIAS
+# --------------------------------------------------
+
 init_db = initialize_database
 
 
+# --------------------------------------------------
+# RUN DATABASE INITIALIZATION
+# --------------------------------------------------
+
 if __name__ == "__main__":
     initialize_database()
-    print("CivicTrust AI database initialized successfully.")
+    print("Database initialized successfully.")
