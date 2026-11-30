@@ -9,3 +9,7 @@ models/
 *.db
 *.sqlite
 .DS_Store
+# Private officer account setup script
+create_officer.py
+
+node_modules/

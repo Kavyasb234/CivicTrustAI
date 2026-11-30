@@ -1,6 +1,9 @@
-streamlit
-pillow
+streamlit>=1.40
+torch
+torchvision
+ultralytics
+Pillow
 opencv-python
 ImageHash
 scikit-image
-numpy
+numpyopencv-python
