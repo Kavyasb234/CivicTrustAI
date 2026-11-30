@@ -1,0 +1,54 @@
+{
+  "n_images": 12,
+  "accuracy_strict": 0.3333333333333333,
+  "uncertain_rate": 0.6666666666666666,
+  "per_class": {
+    "Likely Genuine": {
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0
+    },
+    "Likely AI-Generated": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0
+    },
+    "Possible Manipulation": {
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0
+    }
+  },
+  "confusion_matrix": [
+    [
+      0,
+      0,
+      0,
+      4
+    ],
+    [
+      0,
+      4,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      4
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ]
+  ],
+  "label_order": [
+    "Likely Genuine",
+    "Likely AI-Generated",
+    "Possible Manipulation",
+    "Uncertain / Manual Review"
+  ]
+}
