@@ -7,3 +7,16 @@ uploads/
 *.db
 *.sqlite
 .DS_Store
+
+# Drainage model files to exclude
+ai_models/drainage_model/dataset/
+ai_models/drainage_model/inspection/
+
+# Water leakage model files to exclude
+ai_models/water_leak_model/dataset/
+ai_models/water_leak_model/raw_positive/
+ai_models/water_leak_model/raw_negative/
+ai_models/water_leak_model/roboflow_raw/
+
+# Database backups
+*.db.backup

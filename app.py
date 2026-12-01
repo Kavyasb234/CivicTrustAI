@@ -3,6 +3,8 @@ import streamlit as st
 from pathlib import Path
 import uuid
 import database
+from drainage_classifier import predict_drainage_image
+from water_leakage_classifier import predict_water_leakage_image
 
 
 # --------------------------------------------------
@@ -104,6 +106,28 @@ with st.form("complaint_form", clear_on_submit=True):
                     # Save uploaded image
                     image_path.write_bytes(image.getvalue())
 
+                    # Run AI assessment for supported categories
+                    ai_prediction = None
+                    ai_confidence = None
+
+                    if category == "Drainage":
+                        try:
+                            ai_prediction, ai_confidence = predict_drainage_image(image)
+                        except Exception as ai_error:
+                            st.warning(
+                                f"AI assessment could not be completed: {ai_error}"
+                            )
+
+                    elif category == "Water Leakage":
+                        try:
+                            ai_prediction, ai_confidence = (
+                                predict_water_leakage_image(image)
+                            )
+                        except Exception as ai_error:
+                            st.warning(
+                                f"AI assessment could not be completed: {ai_error}"
+                            )
+
                     # Save complaint in the database
                     complaint_id = database.save_complaint(
                         citizen_name=citizen_name.strip(),
@@ -117,6 +141,29 @@ with st.form("complaint_form", clear_on_submit=True):
                         f"Complaint submitted successfully! "
                         f"Your complaint ID is {complaint_id}."
                     )
+
+                    # Display AI assessment
+                    if ai_prediction == "drainage_issue":
+                        st.info("AI Assessment: Possible culvert blockage detected.")
+
+                    elif ai_prediction == "no_drainage_issue":
+                        st.info("AI Assessment: No visible culvert blockage detected.")
+
+                    elif ai_prediction == "water_leakage":
+                        st.warning(
+                            "AI Assessment: Possible water leakage detected "
+                            "(leaking/broken pipe, tap, or water connection)."
+                        )
+
+                    elif ai_prediction == "no_water_leakage":
+                        st.info("AI Assessment: No water leakage detected.")
+
+                    if ai_prediction is not None:
+                        st.caption(
+                            f"Model score: {ai_confidence:.2f}%. "
+                            "This is a preliminary assessment and should be "
+                            "verified by a human reviewer."
+                        )
 
             except Exception as error:
                 st.error(f"Could not submit complaint: {error}")
