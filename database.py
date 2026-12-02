@@ -5,6 +5,7 @@ import uuid
 import json
 import math
 
+
 from pathlib import Path
 from contextlib import contextmanager
 
@@ -2343,3 +2344,47 @@ def get_officer_by_id(officer_id):
         """, (officer_id,)).fetchone()
 
         return dict(officer) if officer else None
+
+
+def save_image_authenticity(
+    complaint_ref,
+    image_role,
+    image_path,
+    result
+):
+
+    with get_connection() as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS image_authenticity (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                complaint_ref TEXT NOT NULL,
+                image_role TEXT NOT NULL,
+                image_path TEXT NOT NULL,
+                verdict TEXT,
+                confidence REAL,
+                needs_manual_review INTEGER,
+                analysis_result TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        connection.execute("""
+            INSERT INTO image_authenticity (
+                complaint_ref,
+                image_role,
+                image_path,
+                verdict,
+                confidence,
+                needs_manual_review,
+                analysis_result
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            str(complaint_ref),
+            image_role,
+            str(image_path),
+            result.get("verdict"),
+            result.get("confidence"),
+            int(result.get("needs_manual_review", True)),
+            json.dumps(result, default=str)
+        ))

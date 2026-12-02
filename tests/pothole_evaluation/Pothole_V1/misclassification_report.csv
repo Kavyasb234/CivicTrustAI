@@ -1,0 +1,3 @@
+image,actual,predicted,confidence
+img_328_jpg.rf.0cc0b8990188aa3a3160d8f4e5213226.jpg,no pothole,pothole,0.708
+img_179_jpg.rf.21bd0481f1ebe71702e2ce782f63a6d3.jpg,pothole,no pothole,0.6402
