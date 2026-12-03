@@ -14,6 +14,7 @@ Confidence:
 
 from pathlib import Path
 from typing import Any
+from water_leakage_classifier import predict_water_leakage_image
 import sys
 
 import torch
@@ -445,6 +446,17 @@ def classify_drainage(image_path: str):
         detections,
         key=lambda item: item["confidence"]
     )
+def classify_water_leakage(image_path: str):
+
+    label, confidence = predict_water_leakage_image(image_path)
+
+    is_leakage = label.strip().lower() == "water_leakage"
+
+    return {
+        "category": "Water Leakage" if is_leakage else None,
+        "label": label,
+        "confidence": confidence / 100.0
+    }
 
 
 # ==================================================
@@ -468,10 +480,11 @@ def classify_complaint(
         )
 
     model_functions = {
-        "Pothole": classify_pothole,
-        "Garbage": classify_garbage,
-        "Drainage": classify_drainage
-    }
+    "Pothole": classify_pothole,
+    "Garbage": classify_garbage,
+    "Drainage": classify_drainage,
+    "Water Leakage": classify_water_leakage
+}
 
     predictions = {}
     errors = {}
