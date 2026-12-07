@@ -1,0 +1,21 @@
+{
+  "accuracy": 0.77,
+  "precision": 0.7612903225806451,
+  "recall": 0.7866666666666666,
+  "f1": 0.7737704918032787,
+  "confusion_matrix": [
+    [
+      226,
+      74
+    ],
+    [
+      64,
+      236
+    ]
+  ],
+  "labels": [
+    "Authentic",
+    "Tampered"
+  ],
+  "n_samples": 600
+}
