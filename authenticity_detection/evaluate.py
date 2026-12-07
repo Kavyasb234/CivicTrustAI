@@ -11,6 +11,7 @@ and results/final_metrics.json.   Run:  python evaluate.py
 import csv
 import json
 import os
+import sys
 import numpy as np
 from sklearn.metrics import precision_recall_fscore_support
 
@@ -21,9 +22,12 @@ from src.metrics import save_confusion_matrix
 FOLDERS = {"real": LIKELY_GENUINE, "ai_generated": LIKELY_AI, "edited": POSSIBLE_MANIP}
 OUTCOMES = [LIKELY_GENUINE, LIKELY_AI, POSSIBLE_MANIP, UNCERTAIN]
 EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
+BASE = os.path.dirname(os.path.abspath(__file__))   # works from any folder
+RESULTS = os.path.join(BASE, "results")
 
 
-def main(root="test_images"):
+def main(root=None):
+    root = root or os.path.join(BASE, "test_images")
     rows = []
     for folder, expected in FOLDERS.items():
         d = os.path.join(root, folder)
@@ -36,10 +40,10 @@ def main(root="test_images"):
                              "manip_score": (r["manipulation"] or {}).get("score"),
                              "reasons": " | ".join(r["reasons"])})
     if not rows:
-        raise SystemExit("No test images found. Put images in test_images/real, ai_generated, edited.")
+        raise SystemExit(f"No test images found in {root}. Put images in real/, ai_generated/, edited/ there.")
 
-    os.makedirs("results", exist_ok=True)
-    with open("results/sample_testing_results.csv", "w", newline="", encoding="utf-8") as fh:
+    os.makedirs(RESULTS, exist_ok=True)
+    with open(os.path.join(RESULTS, "sample_testing_results.csv"), "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
         w.writeheader()
         w.writerows(rows)
@@ -49,7 +53,7 @@ def main(root="test_images"):
     cm = np.zeros((4, 4), dtype=int)
     for e, p in zip(exp, prd):
         cm[e, p] += 1
-    save_confusion_matrix(cm, OUTCOMES, "results/final_confusion_matrix.png", "Final 4-outcome results")
+    save_confusion_matrix(cm, OUTCOMES, os.path.join(RESULTS, "final_confusion_matrix.png"), "Final 4-outcome results")
 
     classes = [0, 1, 2]  # Uncertain counts as 'not correct' for every class
     p, r, f1, _ = precision_recall_fscore_support(exp, prd, labels=classes, zero_division=0)
@@ -61,10 +65,10 @@ def main(root="test_images"):
                       for i, c in enumerate(classes)},
         "confusion_matrix": cm.tolist(), "label_order": OUTCOMES,
     }
-    with open("results/final_metrics.json", "w") as fh:
+    with open(os.path.join(RESULTS, "final_metrics.json"), "w") as fh:
         json.dump(summary, fh, indent=2)
     print(json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1] if len(sys.argv) > 1 else None)   # optional: python evaluate.py <test_images_folder>

@@ -73,5 +73,6 @@ def detect_ai_generated(image_path: str, downscale="auto") -> dict:
     return {
         "score": round(score, 4),
         "label": "likely_ai_generated" if score >= 0.5 else "not_detected_as_ai_generated",
-        "note": None,
+        "note": ("Experimental pixel-based score: unreliable on phone photos, screenshots and newer "
+                 "generators. The final verdict never relies on it alone."),
     }
