@@ -12,7 +12,7 @@ AI_HIGH = 0.85        # strong AI signal
 AI_VERY_HIGH = 0.95   # strong enough to call AI even without a second signal
 AI_LOW = 0.30         # clearly not AI
 AI_LOW_WITH_CAMERA = 0.45
-MANIP_HIGH = 0.75
+MANIP_HIGH = 0.60
 MANIP_MID = 0.50
 MANIP_LOW = 0.35
 
@@ -40,12 +40,29 @@ def fuse(ai: dict, manip: dict, exif: dict) -> dict:
         reasons.append("The file's metadata says part of the image was edited with AI tools.")
         return out(POSSIBLE_MANIP, "medium")
 
-    # 1. Metadata says an AI tool made it (needs the pixels not to strongly disagree)
-    if ai_tool and (ai_s is None or ai_s >= AI_LOW):
+    # 1. Explicit generator provenance in metadata is stronger than the pixel
+    # classifier. New generators such as Gemini can score very low in that model.
+    if ai_tool:
         reasons.append("Metadata mentions an AI image generator.")
         if ai_s is not None:
             reasons.append(f"AI detector score {ai_s:.2f}.")
-        return out(LIKELY_AI, "high" if ai_s and ai_s >= AI_HIGH else "medium")
+        return out(LIKELY_AI, "high" if ai_s is not None and ai_s >= AI_HIGH else "medium")
+
+    # The current pixel model is known to over-score some genuine phone photos.
+    # Camera make/model plus clean manipulation signals are stronger provenance
+    # evidence than a conflicting pixel-only score.
+    if ai_s is not None and ai_s >= AI_HIGH and cam and mp_s < MANIP_HIGH and not edit:
+        reasons.append(f"Pixel detector score is high ({ai_s:.2f}), but camera metadata is present and manipulation evidence is low.")
+        reasons.append("Camera provenance takes priority over the known false-positive-prone pixel score.")
+        return out(LIKELY_GENUINE, "medium")
+
+    # Report an edit signal before considering the less reliable AI pixel score.
+    # The detector's public label begins at 0.60; align fusion with that threshold.
+    if mp_s >= MANIP_HIGH or (edit and mp_s >= MANIP_MID):
+        reasons.append(f"Manipulation score is {mp_s:.2f} (uneven compression/error levels).")
+        if edit:
+            reasons.append("Editing software mentioned in metadata.")
+        return out(POSSIBLE_MANIP, "high" if (mp_s >= MANIP_HIGH and edit) else "medium")
 
     # 2. AI detector strongly positive. The AI score ALONE is not enough: the model was
     #    trained on small CIFAKE images, so it can be over-confident on large phone photos.
@@ -64,17 +81,7 @@ def fuse(ai: dict, manip: dict, exif: dict) -> dict:
                        "so a person should check this image.")
         return out(UNCERTAIN, "low")
 
-    # 3. Manipulation
-    if mp_s >= MANIP_HIGH or (edit and mp_s >= MANIP_MID):
-        reasons.append(f"Manipulation score is {mp_s:.2f} (uneven compression/error levels).")
-        if edit:
-            reasons.append("Editing software mentioned in metadata.")
-        if ai_s is not None and ai_s >= 0.5:
-            reasons.append("AI detector is also somewhat raised.")
-            return out(UNCERTAIN, "low")
-        return out(POSSIBLE_MANIP, "high" if (mp_s >= MANIP_HIGH and edit) else "medium")
-
-    # 4. Genuine needs POSITIVE evidence (camera metadata). Low scores alone are not enough,
+    # Genuine needs positive evidence. Missing metadata alone is not proof of fabrication,
     #    because the AI detector can miss images from newer generators.
     if ai_s is not None and mp_s < MANIP_LOW and not edit and cam and ai_s <= AI_LOW_WITH_CAMERA:
         reasons.append(f"AI score low ({ai_s:.2f}) and manipulation score low ({mp_s:.2f}).")

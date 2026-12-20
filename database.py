@@ -42,6 +42,26 @@ CATEGORY_DEPARTMENTS = {
 }
 
 
+def normalize_department_name(value):
+    """Match legacy General Civil records to the canonical General Civic name."""
+    name = " ".join(str(value or "").split()).casefold()
+    if not name:
+        return "general civic department"
+    return name.replace("general civil department", "general civic department")
+
+
+def normalize_authority_name(value):
+    """Normalize BBMP and municipal authority labels used by older records."""
+    name = " ".join(str(value or "").split()).casefold()
+    if not name:
+        return ""
+    if "bbmp" in name or "bruhat bengaluru" in name:
+        return "bbmp"
+    if "municip" in name or name in {"ulb", "urban local body"}:
+        return "municipality"
+    return name
+
+
 # ============================================================
 # 2. DATABASE CONNECTION
 # ============================================================
@@ -347,7 +367,9 @@ def initialize_database():
                 complaint["id"]
             ))
 
-        # Add missing departments to old complaints.
+        # Keep existing complaint routing aligned with the category map.
+        # Earlier versions could leave categories such as Pothole under the
+        # General Civic Department and show them in the wrong officer queue.
 
         for category, department in CATEGORY_DEPARTMENTS.items():
 
@@ -355,7 +377,6 @@ def initialize_database():
                 UPDATE complaints
                 SET assigned_department = ?
                 WHERE category = ?
-                AND assigned_department IS NULL
             """, (
                 department,
                 category
@@ -379,10 +400,7 @@ def initialize_database():
                 UNIQUE(complaint_id, user_id),
 
                 FOREIGN KEY(complaint_id)
-                    REFERENCES complaints(id),
-
-                FOREIGN KEY(user_id)
-                    REFERENCES users(id)
+                    REFERENCES complaints(id)
             )
         """)
 
@@ -404,10 +422,36 @@ def initialize_database():
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP,
 
                 FOREIGN KEY(complaint_id)
-                    REFERENCES complaints(id),
+                    REFERENCES complaints(id)
+            )
+        """)
 
-                FOREIGN KEY(user_id)
-                    REFERENCES users(id)
+        # These community tables also store officer actions. Remove legacy citizen-only
+        # foreign keys on existing databases while preserving every existing row.
+        for table_name, schema in {
+            "supports": "CREATE TABLE supports (id INTEGER PRIMARY KEY AUTOINCREMENT, complaint_id INTEGER NOT NULL, user_id INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(complaint_id, user_id))",
+            "comments": "CREATE TABLE comments (id INTEGER PRIMARY KEY AUTOINCREMENT, complaint_id INTEGER NOT NULL, user_id INTEGER NOT NULL, message TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)",
+        }.items():
+            table_sql = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table_name,)).fetchone()[0]
+            if "FOREIGN KEY" in (table_sql or "").upper():
+                temp_name = f"{table_name}_role_migration"
+                connection.execute(f"DROP TABLE IF EXISTS {temp_name}")
+                connection.execute(schema.replace(f"CREATE TABLE {table_name}", f"CREATE TABLE {temp_name}"))
+                connection.execute(f"INSERT INTO {temp_name} SELECT * FROM {table_name}")
+                connection.execute(f"DROP TABLE {table_name}")
+                connection.execute(f"ALTER TABLE {temp_name} RENAME TO {table_name}")
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recipient_id INTEGER NOT NULL,
+                recipient_role TEXT NOT NULL,
+                complaint_id INTEGER,
+                kind TEXT NOT NULL,
+                message TEXT NOT NULL,
+                is_read INTEGER DEFAULT 0,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(complaint_id) REFERENCES complaints(id)
             )
         """)
 
@@ -858,15 +902,67 @@ def update_officer_status(
 # 13. COMPLAINT PRIORITY CALCULATION
 # ============================================================
 
-def calculate_priority_score(
-    complaint_id,
-    severity_score=50
-):
+def assess_complaint_severity(category, description):
+    """
+    Estimate a baseline severity from the complaint category and
+    explicit risk indicators in the description.
 
-    severity_score = max(
-        0,
-        min(int(severity_score), 100)
+    This is a transparent rule-based estimate, not a substitute for
+    emergency assessment or human review.
+    """
+
+    category_severity = {
+        "Pothole": 85,
+        "Drainage": 85,
+        "Water Leakage": 80,
+        "Garbage": 65,
+        "Other": 50
+    }
+
+    severity = category_severity.get(category, 50)
+    description_text = (description or "").casefold()
+
+    high_risk_keywords = (
+        "accident",
+        "injury",
+        "injured",
+        "dangerous",
+        "life threatening",
+        "electric shock",
+        "open manhole",
+        "overflowing sewage",
+        "contaminated water",
+        "major flooding",
+        "road collapse",
+        "people falling",
+        "vehicle crash"
     )
+
+    medium_risk_keywords = (
+        "heavy leakage",
+        "continuous leakage",
+        "blocked drainage",
+        "overflowing",
+        "near school",
+        "near hospital",
+        "main road",
+        "traffic",
+        "bad smell",
+        "stray animals",
+        "water wastage",
+        "waterlogging",
+        "deep pothole"
+    )
+
+    if any(keyword in description_text for keyword in high_risk_keywords):
+        severity += 15
+    elif any(keyword in description_text for keyword in medium_risk_keywords):
+        severity += 8
+
+    return min(severity, 100)
+
+
+def calculate_priority_score(complaint_id, severity_score=None):
 
     with get_connection() as connection:
 
@@ -879,8 +975,22 @@ def calculate_priority_score(
         if not complaint:
             raise ValueError("Complaint not found.")
 
-        # Citizen support.
+        # When recalculating (for example, after a community vote),
+        # retain the severity already stored for this complaint.
+        if severity_score is None:
+            severity_score = complaint["severity_score"]
+            if severity_score is None:
+                severity_score = assess_complaint_severity(
+                    complaint["category"],
+                    complaint["description"]
+                )
 
+        severity_score = max(
+            0,
+            min(int(severity_score), 100)
+        )
+
+        # Citizen support.
         support_count = connection.execute("""
             SELECT COUNT(*)
             FROM supports
@@ -892,8 +1002,7 @@ def calculate_priority_score(
             100
         )
 
-        # Repeated complaints at the same location.
-
+        # Repeated complaints at the same category and location.
         recurrence_count = connection.execute("""
             SELECT COUNT(*)
             FROM complaints
@@ -912,10 +1021,7 @@ def calculate_priority_score(
         )
 
         # Previous resolution failures.
-
-        failure_count = complaint[
-            "resolution_failure_count"
-        ] or 0
+        failure_count = complaint["resolution_failure_count"] or 0
 
         failure_score = min(
             failure_count * 25,
@@ -923,7 +1029,6 @@ def calculate_priority_score(
         )
 
         # Complaint age.
-
         age_days = connection.execute("""
             SELECT MAX(
                 0,
@@ -942,25 +1047,25 @@ def calculate_priority_score(
             100
         )
 
-        # Weighted score.
-
+        # Weighted priority score.
         priority_score = round(
-            support_score * 0.25
+            support_score * 0.20
             +
-            severity_score * 0.30
+            severity_score * 0.40
             +
-            recurrence_score * 0.20
+            recurrence_score * 0.15
             +
             failure_score * 0.15
             +
             age_score * 0.10
         )
 
-        if severity_score >= 90:
-            priority_score = max(
-                priority_score,
-                80
-            )
+        # Severity floors keep serious complaints from being labelled Low
+        # solely because they have few community votes or are newly reported.
+        if severity_score >= 85:
+            priority_score = max(priority_score, 70)
+        elif severity_score >= 75:
+            priority_score = max(priority_score, 40)
 
         connection.execute("""
             UPDATE complaints
@@ -1008,69 +1113,101 @@ def calculate_priority_score(
 # END OF PART 1
 # ============================================================
 # ============================================================
-# 14. AUTOMATIC OFFICER ASSIGNMENT
+# 14. MANUAL OFFICER ASSIGNMENT
 # ============================================================
 
 def assign_complaint_to_officer(complaint_id):
-    """Assign only when authority, department and area match an active officer.
-    Otherwise retain the complaint in the General Civic queue.
+    """
+    Automatic assignment is disabled.
+    A complaint remains unassigned until an eligible officer
+    manually takes responsibility.
     """
     with get_connection() as connection:
-        complaint = connection.execute("SELECT * FROM complaints WHERE id=?", (complaint_id,)).fetchone()
+        complaint = connection.execute(
+            "SELECT id FROM complaints WHERE id = ?",
+            (complaint_id,)
+        ).fetchone()
+
         if not complaint:
             raise ValueError("Complaint not found.")
-        authority = (complaint["assigned_authority"] or "").strip()
-        department = (complaint["assigned_department"] or "").strip()
-        area = (complaint["assigned_jurisdiction"] or complaint["location"] or "").strip()
-        if not authority:
-            authority = "BBMP"
-            connection.execute("UPDATE complaints SET assigned_authority=? WHERE id=?", (authority, complaint_id))
-        # Do not route GPS-less complaints to a random officer: the citizen's
-        # manually entered area is the jurisdiction key.
-        officer = connection.execute("""
-            SELECT o.id, COUNT(c.id) AS active_load
-            FROM officers o
-            LEFT JOIN complaints c ON c.assigned_officer_id=o.id
-                AND c.status NOT IN ('Resolved','Rejected')
-            WHERE o.active=1
-              AND LOWER(TRIM(COALESCE(o.authority_type,'')))=LOWER(TRIM(?))
-              AND LOWER(TRIM(COALESCE(o.department,'')))=LOWER(TRIM(?))
-              AND LOWER(TRIM(COALESCE(o.jurisdiction,'')))=LOWER(TRIM(?))
-            GROUP BY o.id ORDER BY active_load ASC, o.id ASC LIMIT 1
-        """, (authority, department, area)).fetchone()
-        if officer:
-            connection.execute("UPDATE complaints SET assigned_officer_id=? WHERE id=?", (officer["id"], complaint_id))
-            return officer["id"]
-        # Preserve category department; leave it unassigned for central review.
-        connection.execute("UPDATE complaints SET assigned_officer_id=NULL WHERE id=?", (complaint_id,))
-        return None
+
+    return None
 
 
 def reassign_unassigned_complaints():
-
+    """
+    Backward-compatible no-op for older callers.
+    It reports unassigned complaints without assigning them.
+    """
     with get_connection() as connection:
-
         rows = connection.execute("""
             SELECT id
             FROM complaints
             WHERE assigned_officer_id IS NULL
-            AND status NOT IN ('Resolved', 'Rejected')
-            ORDER BY priority_score DESC
+              AND status NOT IN ('Resolved', 'Rejected')
+            ORDER BY priority_score DESC, id DESC
         """).fetchall()
 
-        complaint_ids = [
-            row["id"] for row in rows
-        ]
+    return {row["id"]: None for row in rows}
 
-    results = {}
 
-    for complaint_id in complaint_ids:
+def take_complaint_responsibility(complaint_id, officer_id, authority):
+    """Assign an open complaint from this officer's department to an authority."""
+    authority = (authority or "").strip()
+    if not authority:
+        raise ValueError("Please select an authority.")
+    if len(authority) > 100:
+        raise ValueError("Authority name is too long.")
 
-        results[complaint_id] = (
-            assign_complaint_to_officer(complaint_id)
-        )
+    with get_connection() as connection:
+        officer = connection.execute("""
+            SELECT id, department
+            FROM officers
+            WHERE id = ? AND active = 1
+        """, (officer_id,)).fetchone()
 
-    return results
+        if not officer:
+            raise PermissionError("Invalid or inactive officer account.")
+
+        complaint = connection.execute("""
+            SELECT id, assigned_department, assigned_authority, assigned_officer_id, status
+            FROM complaints
+            WHERE id = ?
+        """, (complaint_id,)).fetchone()
+
+        if not complaint:
+            raise ValueError("Complaint not found.")
+
+        if normalize_department_name(officer["department"]) != normalize_department_name(complaint["assigned_department"]):
+            raise PermissionError("You can only assign complaints from your department.")
+
+        selected_authority = normalize_authority_name(authority)
+
+        if selected_authority not in {"bbmp", "municipality"}:
+            raise ValueError("Choose BBMP or Municipality as the handling authority.")
+
+        if complaint["status"] in ("Awaiting Citizen Confirmation", "Resolved", "Rejected"):
+            raise ValueError("This complaint already has a resolution awaiting citizen review or is closed.")
+
+        cursor = connection.execute("""
+            UPDATE complaints
+            SET assigned_authority = ?,
+                assigned_officer_id = ?,
+                assigned_jurisdiction = NULL
+            WHERE id = ?
+              AND status NOT IN ('Awaiting Citizen Confirmation', 'Resolved', 'Rejected')
+        """, (
+            "Municipal Corporation" if selected_authority == "municipality" else "BBMP",
+            officer_id,
+            complaint_id
+        ))
+
+        if cursor.rowcount != 1:
+            raise PermissionError(
+                "This complaint could not be assigned. Refresh and try again."
+            )
+
+    return True
 
 
 # ============================================================
@@ -1091,7 +1228,7 @@ def save_complaint(
     jurisdiction=None,
     ai_category=None,
     ai_confidence=None,
-    severity_score=50
+    severity_score=None
 ):
 
     if not citizen_name or not citizen_name.strip():
@@ -1105,6 +1242,12 @@ def save_complaint(
 
     if not location or not location.strip():
         raise ValueError("Complaint location is required.")
+    if " ".join(location.casefold().split()) in {
+        "location not shared (gps unavailable)",
+        "location unavailable",
+        "unknown location",
+    }:
+        raise ValueError("A specific complaint location is required.")
 
     if visibility not in ALLOWED_VISIBILITY:
         raise ValueError("Invalid complaint visibility.")
@@ -1130,6 +1273,17 @@ def save_complaint(
             )
 
     department = CATEGORY_DEPARTMENTS[category]
+
+    if severity_score is None:
+        severity_score = assess_complaint_severity(
+            category,
+            description
+        )
+
+    severity_score = max(
+        0,
+        min(int(severity_score), 100)
+    )
 
     public_id = (
         "CT-" + uuid.uuid4().hex[:10].upper()
@@ -1175,7 +1329,7 @@ def save_complaint(
             authority_type,
             department,
             jurisdiction,
-            max(0, min(int(severity_score), 100))
+            severity_score
         ))
 
         complaint_id = cursor.lastrowid
@@ -1183,10 +1337,6 @@ def save_complaint(
     calculate_priority_score(
         complaint_id,
         severity_score
-    )
-
-    assign_complaint_to_officer(
-        complaint_id
     )
 
     return public_id
@@ -1235,6 +1385,32 @@ def get_complaint_by_public_id(public_id):
         return dict(row) if row else None
 
 
+def find_exact_duplicate_complaint(user_id, category, description, location, image_sha256):
+    """Return an existing same-user complaint with identical text, location, and photo."""
+    normalize_text = lambda value: " ".join(str(value or "").casefold().split())
+    target = (normalize_text(category), normalize_text(description), normalize_text(location))
+
+    with get_connection() as connection:
+        rows = connection.execute("""
+            SELECT id, public_id, category, description, location, image_path
+            FROM complaints
+            WHERE user_id = ?
+        """, (user_id,)).fetchall()
+
+    for row in rows:
+        if (normalize_text(row["category"]), normalize_text(row["description"]), normalize_text(row["location"])) != target:
+            continue
+        stored_path = Path(str(row["image_path"] or "").replace("\\", "/"))
+        if not stored_path.is_absolute():
+            stored_path = BASE_DIR / stored_path
+        if not stored_path.is_file():
+            continue
+        stored_hash = hashlib.sha256(stored_path.read_bytes()).hexdigest()
+        if stored_hash == image_sha256:
+            return dict(row)
+    return None
+
+
 # ============================================================
 # 17. CITIZEN COMPLAINT HISTORY
 # ============================================================
@@ -1273,26 +1449,35 @@ def configure_kengeri_sanitation_officer(officer_id=1):
     return True
 
 def get_officer_complaints(officer_id):
+    """Return complaints in the active officer's category department only."""
     with get_connection() as connection:
-        officer = connection.execute(
-            "SELECT * FROM officers WHERE id=? AND active=1", (officer_id,)
-        ).fetchone()
+        officer = connection.execute("""
+            SELECT id, department
+            FROM officers
+            WHERE id = ? AND active = 1
+        """, (officer_id,)).fetchone()
+
         if not officer:
             return []
-        if (officer["department"] or "").strip().lower() == "general civic department":
-            rows = connection.execute("""
-                SELECT * FROM complaints
-                WHERE assigned_department='General Civic Department'
-                  AND assigned_officer_id IS NULL
-                  AND LOWER(TRIM(COALESCE(assigned_authority,'')))=LOWER(TRIM(?))
-                ORDER BY priority_score DESC, id DESC
-            """, (officer["authority_type"],)).fetchall()
-        else:
-            rows = connection.execute("""
-                SELECT * FROM complaints
-                WHERE assigned_officer_id=?
-                ORDER BY priority_score DESC, id DESC
-            """, (officer_id,)).fetchall()
+
+        department = (officer["department"] or "").strip() or "General Civic Department"
+
+        rows = connection.execute("""
+            SELECT
+                complaints.*,
+                CASE
+                    WHEN complaints.assigned_officer_id IS NULL
+                        THEN 'Unassigned - Needs Review'
+                    WHEN complaints.assigned_officer_id = ?
+                        THEN 'Assigned to You'
+                    ELSE 'Assigned to Another Officer'
+                END AS assignment_label
+            FROM complaints
+            WHERE REPLACE(LOWER(TRIM(COALESCE(complaints.assigned_department, ''))),
+                          'general civil department', 'general civic department') = ?
+            ORDER BY complaints.priority_score DESC, complaints.id DESC
+        """, (officer_id, normalize_department_name(department))).fetchall()
+
         return [dict(row) for row in rows]
 
 
@@ -1398,8 +1583,11 @@ def get_public_feed():
 
 def toggle_support(
     complaint_id,
-    user_id
+    user_id,
+    actor_role="citizen"
 ):
+
+    actor_id = user_id if actor_role == "citizen" else -(int(user_id) + 1)
 
     with get_connection() as connection:
 
@@ -1412,7 +1600,7 @@ def toggle_support(
         if not complaint:
             raise ValueError("Complaint not found.")
 
-        if complaint["visibility"] != "Public":
+        if complaint["visibility"] != "Public" and actor_role != "officer":
             raise ValueError(
                 "Private complaints cannot receive support."
             )
@@ -1424,7 +1612,7 @@ def toggle_support(
             AND user_id = ?
         """, (
             complaint_id,
-            user_id
+            actor_id
         )).fetchone()
 
         if existing:
@@ -1435,7 +1623,7 @@ def toggle_support(
                 AND user_id = ?
             """, (
                 complaint_id,
-                user_id
+                actor_id
             ))
 
             added = False
@@ -1450,7 +1638,7 @@ def toggle_support(
                 VALUES (?, ?)
             """, (
                 complaint_id,
-                user_id
+                actor_id
             ))
 
             added = True
@@ -1473,8 +1661,11 @@ def get_support_count(complaint_id):
 
 def user_has_supported(
     complaint_id,
-    user_id
+    user_id,
+    actor_role="citizen"
 ):
+
+    actor_id = user_id if actor_role == "citizen" else -(int(user_id) + 1)
 
     with get_connection() as connection:
 
@@ -1485,7 +1676,7 @@ def user_has_supported(
             AND user_id = ?
         """, (
             complaint_id,
-            user_id
+            actor_id
         )).fetchone()
 
         return row is not None
@@ -1498,7 +1689,8 @@ def user_has_supported(
 def add_comment(
     complaint_id,
     user_id,
-    message
+    message,
+    actor_role="citizen"
 ):
 
     if not message or not message.strip():
@@ -1515,11 +1707,12 @@ def add_comment(
         if not complaint:
             raise ValueError("Complaint not found.")
 
-        if complaint["visibility"] != "Public":
+        if complaint["visibility"] != "Public" and actor_role != "officer":
             raise ValueError(
                 "Comments are disabled for private complaints."
             )
 
+        actor_id = user_id if actor_role == "citizen" else -(int(user_id) + 1)
         cursor = connection.execute("""
             INSERT INTO comments (
                 complaint_id,
@@ -1529,7 +1722,7 @@ def add_comment(
             VALUES (?, ?, ?)
         """, (
             complaint_id,
-            user_id,
+            actor_id,
             message.strip()
         ))
 
@@ -1547,12 +1740,12 @@ def get_comments(complaint_id):
                 cm.user_id,
                 cm.message,
                 cm.created_at,
-                u.name AS citizen_name
+                COALESCE(u.name, o.name, 'Citizen') AS citizen_name
 
             FROM comments cm
 
-            JOIN users u
-                ON cm.user_id = u.id
+            LEFT JOIN users u ON cm.user_id = u.id
+            LEFT JOIN officers o ON cm.user_id = -(o.id + 1)
 
             WHERE cm.complaint_id = ?
 
@@ -1560,6 +1753,37 @@ def get_comments(complaint_id):
         """, (complaint_id,)).fetchall()
 
         return [dict(row) for row in rows]
+
+
+def create_notification(recipient_id, recipient_role, message, complaint_id=None, kind="update"):
+    if not recipient_id:
+        return
+    with get_connection() as connection:
+        connection.execute("""
+            INSERT INTO notifications (recipient_id, recipient_role, complaint_id, kind, message)
+            VALUES (?, ?, ?, ?, ?)
+        """, (recipient_id, recipient_role, complaint_id, kind, message))
+
+
+def get_notifications(recipient_id, recipient_role):
+    with get_connection() as connection:
+        rows = connection.execute("""
+            SELECT n.*, c.public_id, c.category
+            FROM notifications n
+            LEFT JOIN complaints c ON c.id = n.complaint_id
+            WHERE n.recipient_id = ? AND n.recipient_role = ?
+            ORDER BY n.id DESC LIMIT 100
+        """, (recipient_id, recipient_role)).fetchall()
+        return [dict(row) for row in rows]
+
+
+def mark_notification_read(notification_id, recipient_id, recipient_role):
+    with get_connection() as connection:
+        cursor = connection.execute("""
+            UPDATE notifications SET is_read = 1
+            WHERE id = ? AND recipient_id = ? AND recipient_role = ?
+        """, (notification_id, recipient_id, recipient_role))
+        return cursor.rowcount > 0
 
 
 # ============================================================
@@ -1869,24 +2093,20 @@ def submit_resolution_for_confirmation(
     complaint_id,
     officer_id,
     image_path,
-    comparison_results
+    comparison_results,
+    resolution_details=None
 ):
-
     if not Path(image_path).is_file():
         raise ValueError("Evidence image not found.")
 
     if isinstance(comparison_results, (dict, list)):
-        comparison_results = json.dumps(
-            comparison_results
-        )
+        comparison_results = json.dumps(comparison_results)
 
     with get_connection() as connection:
-
         officer = connection.execute("""
-            SELECT *
+            SELECT id, department
             FROM officers
-            WHERE id = ?
-            AND active = 1
+            WHERE id = ? AND active = 1
         """, (officer_id,)).fetchone()
 
         if not officer:
@@ -1901,42 +2121,12 @@ def submit_resolution_for_confirmation(
         if not complaint:
             raise ValueError("Complaint not found.")
 
-        if complaint["assigned_officer_id"] != officer_id:
-            raise PermissionError(
-                "This complaint is not assigned to you."
-            )
+        officer_department = (officer["department"] or "").strip() or "General Civic Department"
+        if normalize_department_name(officer_department) != normalize_department_name(complaint["assigned_department"]):
+            raise PermissionError("This complaint is outside your department category.")
 
-        if (
-            complaint["assigned_authority"]
-            != officer["authority_type"]
-        ):
-            raise PermissionError(
-                "Authority mismatch."
-            )
-
-        if (
-            complaint["assigned_department"]
-            != officer["department"]
-        ):
-            raise PermissionError(
-                "Department mismatch."
-            )
-
-        if (
-            complaint["assigned_jurisdiction"]
-            != officer["jurisdiction"]
-        ):
-            raise PermissionError(
-                "Jurisdiction mismatch."
-            )
-
-        if complaint["status"] in [
-            "Resolved",
-            "Rejected"
-        ]:
-            raise ValueError(
-                "This complaint is already closed."
-            )
+        if complaint["status"] in ("Awaiting Citizen Confirmation", "Resolved", "Rejected"):
+            raise ValueError("This complaint already has a resolution awaiting citizen review or is closed.")
 
         connection.execute("""
             INSERT INTO resolution_evidence (
@@ -1955,16 +2145,26 @@ def submit_resolution_for_confirmation(
             "Awaiting Citizen Confirmation"
         ))
 
-        connection.execute("""
+        assignment_cursor = connection.execute("""
             UPDATE complaints
-            SET status = ?,
+            SET assigned_officer_id = ?,
+                status = ?,
+                resolution_details = ?,
                 resolution_submitted_at = CURRENT_TIMESTAMP,
                 resolved_at = NULL
             WHERE id = ?
+              AND REPLACE(LOWER(TRIM(COALESCE(assigned_department, ''))), 'general civil department', 'general civic department') = ?
+              AND status NOT IN ('Awaiting Citizen Confirmation', 'Resolved', 'Rejected')
         """, (
+            officer_id,
             "Awaiting Citizen Confirmation",
-            complaint_id
+            (resolution_details or "").strip() or None,
+            complaint_id,
+            normalize_department_name(officer_department)
         ))
+
+        if assignment_cursor.rowcount != 1:
+            raise PermissionError("This complaint is outside your department or has already been resolved. Refresh and try again.")
 
     return True
 
@@ -2302,9 +2502,8 @@ if __name__ == "__main__":
     print("Citizen authentication: Ready")
     print("Officer authentication: Ready")
     print("Complaint management: Ready")
-    print("Automatic officer assignment: Ready")
-    print("Department routing: Ready")
-    print("Jurisdiction filtering: Ready")
+    print("Manual officer responsibility: Ready")
+    print("Department-wide complaint visibility: Ready")
     print("Community feed: Ready")
     print("Community support: Ready")
     print("Community comments: Ready")
@@ -2388,3 +2587,65 @@ def save_image_authenticity(
             int(result.get("needs_manual_review", True)),
             json.dumps(result, default=str)
         ))
+        # ============================================================
+# 40. GET IMAGE AUTHENTICITY RESULT
+# ============================================================
+
+def get_image_authenticity(
+    complaint_ref,
+    image_role="citizen_complaint"
+):
+    """
+    Retrieve the latest saved AI authenticity result.
+    Existing records are only read, never modified.
+    """
+
+    with get_connection() as connection:
+
+        # Check whether the table exists.
+        table = connection.execute("""
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'table'
+              AND name = 'image_authenticity'
+        """).fetchone()
+
+        if not table:
+            return None
+
+        row = connection.execute("""
+            SELECT
+                verdict,
+                confidence,
+                needs_manual_review,
+                analysis_result,
+                image_path,
+                created_at
+            FROM image_authenticity
+            WHERE complaint_ref = ?
+              AND image_role = ?
+            ORDER BY id DESC
+            LIMIT 1
+        """, (
+            str(complaint_ref),
+            image_role
+        )).fetchone()
+
+        if not row:
+            return None
+
+        result = dict(row)
+
+        if result.get("analysis_result"):
+            try:
+                result["analysis_result"] = json.loads(
+                    result["analysis_result"]
+                )
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+        result["needs_manual_review"] = bool(
+            result["needs_manual_review"]
+        )
+
+        return result

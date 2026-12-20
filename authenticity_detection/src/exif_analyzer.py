@@ -26,6 +26,8 @@ AI_TOOLS = [
 AI_FILE_MARKERS = [
     b"trainedalgorithmicmedia", b"algorithmicmedia", b"synthid", b"made with google ai",
     b"dall-e", b"midjourney", b"stable diffusion", b"firefly", b"imagen", b"gemini",
+    b"google deepmind", b"google ai studio", b"gemini generated", b"imagen 3",
+    b"imagen-3", b"made with gemini",
 ]
 
 
@@ -50,7 +52,19 @@ def _provenance(image_path):
     markers = [m.decode() for m in AI_FILE_MARKERS if m in raw]
     composite = raw.count(b"compositewithtrainedalgorithmicmedia")
     full = raw.count(b"trainedalgorithmicmedia") - composite
-    declared = full > 0 or b"synthid" in raw or b"made with google ai" in raw
+    # Some Gemini exports expose the generator name but omit IPTC's formal
+    # trainedAlgorithmicMedia field. Treat that explicit provenance as AI too.
+    declared = (
+        full > 0
+        or b"synthid" in raw
+        or b"made with google ai" in raw
+        or b"gemini generated" in raw
+        or b"made with gemini" in raw
+        or b"google ai studio" in raw
+        or b"google deepmind" in raw
+        or b"imagen 3" in raw
+        or b"imagen-3" in raw
+    )
     edited = composite > 0 and not declared
     return markers, declared, edited
 

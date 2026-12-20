@@ -26,6 +26,9 @@ router = APIRouter(
 # Configure JWT
 SECRET_KEY = os.getenv("CIVICTRUST_SECRET_KEY")
 
+if not SECRET_KEY and os.getenv("CIVICTRUST_ENV", "development").lower() == "production":
+    raise RuntimeError("CIVICTRUST_SECRET_KEY must be set in production.")
+
 if not SECRET_KEY:
     SECRET_KEY = "CHANGE-THIS-LOCAL-DEV-SECRET-BEFORE-DEPLOYMENT"
 

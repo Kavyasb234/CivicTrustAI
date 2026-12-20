@@ -1,4 +1,10 @@
 streamlit>=1.40
+fastapi
+uvicorn[standard]
+python-multipart
+python-jose[cryptography]
+email-validator
+scikit-learn==1.9.1
 torch
 torchvision
 ultralytics
@@ -6,4 +12,5 @@ Pillow
 opencv-python
 ImageHash
 scikit-image
-numpyopencv-python
+numpy
+opencv-python-headless

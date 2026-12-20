@@ -38,17 +38,22 @@ function MapRecenter({ position }) {
 }
 
 export default function LocationPicker({ onConfirm, onClose }) {
+  const geolocationAvailable =
+    typeof navigator !== "undefined" && Boolean(navigator.geolocation);
+
   const [position, setPosition] = useState([12.9716, 77.5946]);
-  const [loading, setLoading] = useState(true);
-  const [address, setAddress] = useState("Finding your location...");
+  const [loading, setLoading] = useState(geolocationAvailable);
+  const [address, setAddress] = useState(
+    geolocationAvailable
+      ? "Finding your location..."
+      : "GPS is not available. Move the map pin to the issue location."
+  );
   const [addressLoading, setAddressLoading] = useState(false);
 
   useEffect(() => {
-    if (!navigator.geolocation) {
-      setAddress("GPS is not available. Move the map pin to the issue location.");
-      setLoading(false);
-      return;
-    }
+    // GPS-unavailable state is initialized above, avoiding a synchronous
+    // state update inside this effect. Manual map selection remains available.
+    if (!geolocationAvailable) return undefined;
 
     navigator.geolocation.getCurrentPosition(
       (result) => {
@@ -56,7 +61,9 @@ export default function LocationPicker({ onConfirm, onClose }) {
         setLoading(false);
       },
       () => {
-        setAddress("GPS permission unavailable. Move the map pin to the issue location.");
+        setAddress(
+          "GPS permission unavailable. Move the map pin to the issue location."
+        );
         setLoading(false);
       },
       {
@@ -65,7 +72,9 @@ export default function LocationPicker({ onConfirm, onClose }) {
         maximumAge: 0,
       }
     );
-  }, []);
+
+    return undefined;
+  }, [geolocationAvailable]);
 
   useEffect(() => {
     let active = true;
@@ -106,17 +115,27 @@ export default function LocationPicker({ onConfirm, onClose }) {
   }, [position]);
 
   return (
-    <div className="location-picker-overlay" role="dialog" aria-modal="true" aria-label="Choose issue location">
+    <div
+      className="location-picker-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Choose issue location"
+    >
       <div className="location-picker-modal">
         <header className="location-picker-header">
           <h2>Choose Issue Location</h2>
-          <button type="button" onClick={onClose} aria-label="Close location selection">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close location selection"
+          >
             ✕
           </button>
         </header>
 
         <p className="location-picker-help">
-          The pin marks the civic issue, not necessarily your current position. Tap the map or drag the pin to the exact spot.
+          The pin marks the civic issue, not necessarily your current position.
+          Tap the map or drag the pin to the exact spot.
         </p>
 
         {loading && (
@@ -153,12 +172,20 @@ export default function LocationPicker({ onConfirm, onClose }) {
         </MapContainer>
 
         <section className="location-picker-address">
-          <strong>{addressLoading ? "Updating selected address..." : "Selected issue location"}</strong>
+          <strong>
+            {addressLoading
+              ? "Updating selected address..."
+              : "Selected issue location"}
+          </strong>
           <p>{address}</p>
         </section>
 
         <footer className="location-picker-actions">
-          <button type="button" className="location-cancel-button" onClick={onClose}>
+          <button
+            type="button"
+            className="location-cancel-button"
+            onClick={onClose}
+          >
             Cancel
           </button>
           <button

@@ -73,19 +73,25 @@ def _load_model():
 
 
 def detect_manipulation(image_path: str) -> dict:
+    img = Image.open(image_path)
+    is_jpeg = img.format in ("JPEG", "JPG")
+
     feats = extract_features(image_path)
     model = _load_model()
+
     if model is not None:
         score = float(model.predict_proba(feats.reshape(1, -1))[0][1])
         source = "trained_model"
     else:
         score = _heuristic_score(feats)
         source = "heuristic_ela"
-    is_jpeg = (Image.open(image_path).format or "").upper() in ("JPEG", "JPG")
+
     note = None
+
     if not is_jpeg:
-        note = "Not a JPEG (PNG/screenshot etc.): ELA is less reliable, so confidence is reduced."
-        score = 0.5 * score + 0.5 * 0.2  # pull toward 'not suspicious' for non-JPEG
+        note = "Not a JPEG: ELA is less reliable, so confidence is reduced."
+        score = 0.5 * score + 0.5 * 0.2
+
     return {
         "score": round(score, 4),
         "label": "possible_manipulation" if score >= 0.6 else "no_clear_manipulation",

@@ -80,9 +80,11 @@ The checkpoint stores how images must be prepared, so `predict.py` needs no chan
 ## Test
 ```
 pytest tests
-python evaluate.py        # needs images in test_images/real, ai_generated, edited
+python evaluate.py        # works from the repository root or this folder
 ```
-Creates `results/sample_testing_results.csv`, `results/final_confusion_matrix.png`, `results/final_metrics.json`.
+Reads test folders relative to this module by default and creates
+`results/sample_testing_results.csv`, `results/final_confusion_matrix.png`, and
+`results/final_metrics.json`. To use another dataset, pass `--root PATH`.
 
 ## Dataset sources (fill in exact links/licences when downloaded)
 - CIFAKE: Real and AI-Generated Synthetic Images (Kaggle) - AI detector
@@ -104,7 +106,14 @@ Confusion matrices: `results/ai_detector_confusion_matrix.png`, `results/manipul
 
 ## Known limitation: newer AI generators
 The pixel-based AI detector was trained on older generators (Midjourney, DALL-E, Stable Diffusion). On test images made with Gemini it
-scored LOW (0.04-0.09), so it can miss newer generators. Because of this the module:
-- never returns "Likely Genuine" without camera metadata (EXIF make/model),
-- calls "Likely AI-Generated" only with a second sign (AI marker in the file metadata, or a generator-like image size),
-- sends everything else to "Uncertain / Manual Review".
+scored LOW (0.04-0.09), so it can miss newer generators. Explicit Gemini/Imagen,
+SynthID, and IPTC generator metadata now takes precedence over the pixel score.
+If the file has no detectable provenance and the signals conflict, the result stays
+manual review because a pixel-only detector cannot reliably distinguish a new
+generator from a genuine photo without representative training data.
+
+The complaint form permits submission when the image is uncertain and marks it for
+officer review; definite AI or manipulation verdicts are blocked. Strong camera
+metadata and low manipulation evidence can outweigh a conflicting pixel score.
+The manipulation model artifact is serialized for scikit-learn 1.9.1; keep the
+installed version aligned with `requirements.txt` to avoid compatibility warnings.
